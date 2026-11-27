@@ -1,0 +1,198 @@
+<div id="review-quiz-__REVIEW_QUIZ_ID__" class="review-quiz">
+  <style>
+    .review-quiz { display:grid; gap:1em }
+    .review-quiz fieldset { border:0; margin:0 0 1em; padding:0; min-width:0 }
+    .review-quiz legend, .review-quiz .review-detail { white-space:pre-wrap; overflow-wrap:anywhere }
+    .review-quiz .review-detail { font-size:calc(var(--font-size-base, 14px)*1.2857) }
+    .review-quiz details { margin:.5em 0 }
+    .review-quiz textarea { width:100%; box-sizing:border-box }
+  </style>
+  <script type="application/json" data-quiz-data>__REVIEW_QUIZ_DATA__</script>
+  <div data-quiz-content></div>
+</div>
+<script>
+(() => {
+  const root = document.getElementById('review-quiz-__REVIEW_QUIZ_ID__');
+  const quiz = JSON.parse(root.querySelector('[data-quiz-data]').textContent);
+  const content = root.querySelector('[data-quiz-content]');
+  if (content.childElementCount) return;
+  const exam = quiz.mode === 'exam';
+  const choices = new Map();
+  const written = new Map();
+  const folds = new Map();
+  let submitted = null;
+  let prepared = null;
+  let restoring = false;
+  let interacted = false;
+
+  function element(tag, text, className) {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  }
+
+  function fold(key, title) {
+    const details = element('details');
+    const summary = element('summary', title, 'cursor-interaction');
+    details.append(summary);
+    folds.set(key, details);
+    summary.addEventListener('click', () => { interacted = true; setTimeout(save, 0); });
+    return details;
+  }
+
+  content.append(element('h2', quiz.title));
+  if (quiz.note) content.append(element('p', quiz.note));
+  const body = quiz.mode === 'diagnostic'
+    ? fold('diagnostic', '可选摸底：展开或收起两道题')
+    : element('div');
+  content.append(body);
+
+  for (const question of quiz.questions) {
+    const group = element('fieldset');
+    group.append(element('legend', question.id + '．' + question.prompt, question.options ? '' : 'review-detail'));
+    if (question.options) {
+      const inputs = [];
+      question.options.forEach((option, index) => {
+        const label = element('label', undefined, 'form-check');
+        const radio = element('input', undefined, 'form-check-input');
+        radio.type = 'radio';
+        radio.name = quiz.id + ':' + question.id;
+        radio.value = String(index);
+        radio.addEventListener('change', () => { interacted = true; invalidatePrepared(); save(); });
+        label.append(radio, element('span', 'ABCDEFGH'[index] + '．' + option, 'form-check-label'));
+        group.append(label);
+        inputs.push(radio);
+      });
+      choices.set(question.id, inputs);
+    } else if (exam) {
+      const area = element('textarea', undefined, 'form-control review-detail');
+      area.rows = 3;
+      area.setAttribute('aria-label', '第' + question.id + '题作答');
+      area.addEventListener('input', () => { interacted = true; invalidatePrepared(); save(); });
+      written.set(question.id, area);
+      group.append(area);
+    } else {
+      const answer = fold('answer:' + question.id, '展开或收起参考答案与详细解析');
+      answer.append(element('p', question.explanation, 'review-detail'));
+      group.append(answer);
+    }
+    body.append(group);
+  }
+
+  const result = element('div');
+  result.setAttribute('aria-live', 'polite');
+  const action = element('button', exam ? '整理拟交答卷' : '提交选择题并批改', 'btn btn-primary');
+  action.type = 'button';
+  if (exam || choices.size) body.append(action);
+  body.append(result);
+  const send = window.openai?.sendFollowUpMessage;
+
+  function pickValues() {
+    return Object.fromEntries(Array.from(choices, ([id, radios]) =>
+      [id, radios.findIndex((radio) => radio.checked)]));
+  }
+
+  function grade() {
+    const picked = pickValues();
+    const unanswered = Object.keys(picked).filter((id) => picked[id] < 0);
+    if (unanswered.length) {
+      result.textContent = '请先完成：' + unanswered.join('、');
+      return;
+    }
+    submitted = { quizId: quiz.id, attemptId: quiz.id + ':1', picks: picked };
+    showFeedback();
+    save();
+  }
+
+  function showFeedback() {
+    const feedback = quiz.questions.filter((item) => item.options).map((item) => {
+      const correct = submitted.picks[item.id] === item.answer;
+      for (const radio of choices.get(item.id)) radio.disabled = true;
+      const message = correct ? '正确。' : '错误。正确选项 ' + 'ABCDEFGH'[item.answer] + '。';
+      return element('p', '第' + item.id + '题：' + message + item.explanation);
+    });
+    result.replaceChildren(...feedback);
+    action.disabled = true;
+  }
+
+  function invalidatePrepared() {
+    if (!prepared) return;
+    prepared = null;
+    result.textContent = '答卷已修改，请重新整理。';
+  }
+
+  function prepareExam() {
+    const picks = pickValues();
+    const answers = quiz.questions.map((item) => {
+      const answer = item.options ? ('ABCDEFGH'[picks[item.id]] || '') : written.get(item.id).value.trim();
+      return '第' + item.id + '题：' + (answer || '未答');
+    });
+    prepared = '正式交卷｜' + quiz.title + '｜试卷 ' + quiz.id + '\n' + answers.join('\n\n');
+    const copy = element('textarea', undefined, 'form-control review-detail');
+    copy.readOnly = true;
+    copy.rows = 6;
+    copy.value = prepared;
+    copy.setAttribute('aria-label', '可复制的正式交卷文本');
+    result.replaceChildren(element('p', '请核对拟交答卷。可以复制到本聊天交卷。'), copy);
+    if (typeof send !== 'function') return;
+    const submit = element('button', '发送正式交卷到本聊天', 'btn');
+    submit.type = 'button';
+    submit.addEventListener('click', async () => {
+      if (!prepared) return;
+      const outgoing = prepared;
+      submit.disabled = true;
+      try {
+        await window.openai.sendFollowUpMessage({ prompt: outgoing, title: '确认向本聊天正式交卷' });
+      } catch {
+        result.append(element('p', '发送未确认。可以复制上面的答卷到聊天。'));
+      } finally {
+        submit.disabled = false;
+      }
+    });
+    result.append(submit);
+  }
+
+  function save() {
+    if (restoring || !window.openai?.setWidgetState) return;
+    const privateContent = {
+      id: quiz.id,
+      picks: pickValues(),
+      open: Array.from(folds).filter(([, node]) => node.open).map(([key]) => key),
+      written: Object.fromEntries(Array.from(written, ([id, area]) => [id, area.value])),
+      submitted
+    };
+    const state = { modelContent: exam ? null : submitted, privateContent };
+    if (new TextEncoder().encode(JSON.stringify(state)).length < 16384) {
+      window.openai.setWidgetState(state).catch(() => {});
+    }
+  }
+
+  function restore(widgetState) {
+    const state = widgetState?.privateContent;
+    if (state?.id !== quiz.id || submitted || interacted) return;
+    restoring = true;
+    for (const [id, radios] of choices) {
+      const selected = state.picks?.[id];
+      if (Number.isInteger(selected) && radios[selected]) radios[selected].checked = true;
+    }
+    for (const [id, area] of written) {
+      if (typeof state.written?.[id] === 'string') area.value = state.written[id];
+    }
+    if (Array.isArray(state.open)) for (const [key, details] of folds) details.open = state.open.includes(key);
+    const attempt = state.submitted;
+    if (!exam && attempt?.quizId === quiz.id && attempt.attemptId === quiz.id + ':1' &&
+        choices.size && Array.from(choices).every(([id, radios]) =>
+          Number.isInteger(attempt.picks?.[id]) && radios[attempt.picks[id]])) {
+      submitted = attempt;
+      for (const [id, radios] of choices) radios[attempt.picks[id]].checked = true;
+      showFeedback();
+    }
+    restoring = false;
+  }
+
+  action.addEventListener('click', () => { interacted = true; (exam ? prepareExam : grade)(); });
+  restore(window.openai?.widgetState);
+  window.addEventListener('openai:set_globals', (event) => restore(event.detail?.globals?.widgetState));
+})();
+</script>
